@@ -4,8 +4,9 @@ Instructions for AI agents.
 
 - **To use the tool**, read [`skills/grab/SKILL.md`](skills/grab/SKILL.md). Install it as a skill
   with the commands in the README, section "For AI agents".
-- **To change the tool**: `grab` (the CLI) and `grab_core.py` (the logic it shares with the MCP
-  server) use the standard library only. Keep it that way. `grab_mcp.py` is the MCP server; its
+- **To change the tool**: `grab` (the CLI), `grab_core.py` (the logic it shares with the MCP
+  server) and `grab_visual.py` (frames, OCR and contact sheets for the server) use the
+  standard library only. Keep it that way. `grab_mcp.py` is the MCP server; its
   one dependency, `mcp`, is declared inline (PEP 723) and runs with `uv run`. Run `bin/ci` before
   you push; the pre-push hook runs it too (`git config core.hooksPath .githooks` once per clone).
   Never bypass the hook.

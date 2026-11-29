@@ -27,7 +27,7 @@ for t in python3 ffmpeg ffprobe uv; do
 done
 
 stage syntax
-python3 -m py_compile grab grab_core.py grab_mcp.py tests/*.py tests/fakes/*.py
+python3 -m py_compile grab grab_core.py grab_mcp.py grab_visual.py tests/*.py tests/fakes/*.py
 bash -n bin/ci .githooks/pre-push
 
 stage "leak scan"
