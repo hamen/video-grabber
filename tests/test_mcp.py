@@ -139,7 +139,7 @@ class YtdlpArgv(Base):
         self.assertEqual(argv[-2:], ["--", TIKTOK])
         joined = " ".join(argv)
         for flag in ["--ignore-config", "--no-playlist", "--write-info-json",
-                     "--no-write-playlist-metafiles", "--write-subs", "--write-auto-subs"]:
+                     "--no-write-playlist-metafiles"]:
             self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("--playlist-items") + 1], "1")
         self.assertEqual(argv[argv.index("--use-extractors") + 1], grab_mcp.EXTRACTORS)
@@ -149,7 +149,11 @@ class YtdlpArgv(Base):
         self.assertEqual(argv[argv.index("--max-filesize") + 1], "300M")
         self.assertEqual(argv[argv.index("-f") + 1], "ba[format_id!=audio]/b")
         self.assertEqual(argv[argv.index("-o") + 1], "/jobs/job-1/media.%(ext)s")
-        self.assertEqual(argv[argv.index("--sub-langs") + 1], "it.*,en.*,ru.*")
+        self.assertNotIn("--write-subs", argv)  # only the first download asks for subtitles
+        subs = grab_mcp.ytdlp_argv(TIKTOK, "/jobs/job-1", "b", None, subs=True)
+        self.assertEqual(subs[subs.index("--sub-langs") + 1], "it.*,en.*,ru.*")
+        self.assertIn("--write-auto-subs", subs)
+        self.assertLess(subs.index("--write-subs"), subs.index("--"))
         video = grab_mcp.ytdlp_argv(TIKTOK, "/jobs/job-1", grab_mcp.VIDEO_FIRST, None, "video")
         self.assertEqual(video[video.index("-o") + 1], "/jobs/job-1/video.%(ext)s")
         self.assertNotIn("--cookies", argv)
@@ -621,9 +625,6 @@ class Protocol(Base):
             self.assertNotIn("ERROR", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class Visual(Base):
     def test_auto_adds_frames_when_the_transcript_is_thin(self):
@@ -671,11 +672,80 @@ class Visual(Base):
         self.assertGreaterEqual(len(sheets), 1)
 
     def test_audio_only_download_gets_a_video_for_the_frames(self):
-        result, sheets = self.run_full(TIKTOK + "?mode=audioshort&pic=life")
+        result, sheets = self.run_full(TIKTOK + "?mode=audioonly&pic=life")
+        calls = self.ytdlp_calls()
+        self.assertEqual([c[c.index("-f") + 1] for c in calls],
+                         [grab_mcp.AUDIO_FIRST, grab_mcp.VIDEO_FIRST])
+        self.assertTrue(calls[1][calls[1].index("-o") + 1].endswith("/video.%(ext)s"))
+        self.assertNotIn("--write-subs", calls[1])  # the first download asked already
+        self.assertEqual(result["transcript"], "block 4")
+        self.assertGreaterEqual(len(sheets), 1)
+        self.assertGreater(len(result["visual"]["frames_s"]), 1)
+
+    def test_a_cut_audio_file_with_a_picture_is_reused_for_the_frames(self):
+        # mode=alwaysshort: every download has a picture and cut audio, so NO_AUDIO; the
+        # last file still has a picture, and the visual part takes it.
+        result, sheets = self.run_full(TIKTOK + "?mode=alwaysshort&pic=life")
+        self.assertEqual(result["transcript_status"], "no_audio")
+        self.assertNotIn(grab_mcp.VIDEO_FIRST,
+                         [c[c.index("-f") + 1] for c in self.ytdlp_calls()])
+        self.assertGreaterEqual(len(sheets), 1)
+
+    def test_video_with_no_sound_format_in_auto_mode(self):
+        result, sheets = self.run_full(TIKTOK + "?mode=nosound&pic=life")
+        self.assertEqual(result["transcript_status"], "no_audio")
         self.assertEqual([c[c.index("-f") + 1] for c in self.ytdlp_calls()],
-                         [grab_mcp.AUDIO_FIRST, "b"])
-        result, sheets = self.run_full(TIKTOK + "?mode=music&pic=life")
-        self.assertIn("transcript", result)
+                         [grab_mcp.AUDIO_FIRST, grab_mcp.VIDEO_FIRST])
+        self.assertGreaterEqual(len(sheets), 1)
+
+    def test_failed_subtitles_do_not_stop_the_download(self):
+        result = self.run_job(TIKTOK + "?mode=subsfail")
+        self.assertEqual(result["transcript"], "block 4")
+        calls = self.ytdlp_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--write-subs", calls[0])
+        self.assertNotIn("--write-subs", calls[1])
+
+    def test_visual_failure_keeps_the_transcript(self):
+        real = grab_visual.extract_frames
+
+        def broken(*a, **kw):
+            raise grab_core.GrabError(grab_visual.FRAMES_FAILED)
+        grab_visual.extract_frames = broken
+        self.addCleanup(setattr, grab_visual, "extract_frames", real)
+        result, sheets = self.run_full()
+        self.assertEqual((result["transcript"], result["visual"], sheets), ("block 4", None, []))
+        os.environ["FAKE_STT"] = "empty"
+        with self.assertRaises(grab_core.GrabError) as cm:
+            self.run_full()
+        self.assertEqual(str(cm.exception), grab_visual.FRAMES_FAILED)
+        self.assertEqual(self.job_dirs(), [])
+
+    def test_a_short_last_sheet(self):
+        result, sheets = self.run_full(TIKTOK + "?pic=life&dur=8", mode="visual", max_frames=5)
+        self.assertEqual(len(result["visual"]["frames_s"]), 5)
+        self.assertEqual(len(sheets), 1)
+        sheet = self.tmp / "sheet.jpg"
+        sheet.write_bytes(sheets[0])
+        size = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width",
+                               "-of", "csv=p=0", str(sheet)], capture_output=True, text=True)
+        self.assertGreater(int(size.stdout), 3 * 384)  # four columns, one row half full
+
+    def test_frame_extraction_is_capped(self):
+        calls = []
+        real = grab_core.Job.run
+
+        def spy(job, cmd, *a, **kw):
+            calls.append(list(cmd))
+            return real(job, cmd, *a, **kw)
+        grab_core.Job.run = spy
+        self.addCleanup(setattr, grab_core.Job, "run", real)
+        self.run_full(TIKTOK + "?pic=life", mode="visual")
+        frames = [c for c in calls if c[0] == "ffmpeg" and "-filter_complex" in c]
+        self.assertEqual(len(frames), 1)
+        i = frames[0].index("-t")
+        self.assertEqual(frames[0][i + 1], str(grab_mcp.DECODE_CAP))
+        self.assertLess(i, frames[0].index("-i"), "-t limits what ffmpeg reads")
 
     def test_silent_video_in_auto_mode_returns_the_frames(self):
         result, sheets = self.run_full(TIKTOK + "?mode=silent&pic=life")
@@ -712,12 +782,16 @@ class Visual(Base):
         self.assertEqual(result["subtitles"], "Hello there\nTwo cups of flour")
 
     def test_frames_that_cannot_be_read(self):
-        self.assert_visual_error(TIKTOK + "?mode=corrupt")
-
-    def assert_visual_error(self, url):
-        with self.assertRaises(grab_core.GrabError):
-            self.run_full(url, mode="visual")
+        with self.assertRaises(grab_core.GrabError) as cm:
+            self.run_full(TIKTOK + "?mode=corrupt", mode="visual")
+        self.assertEqual(str(cm.exception), grab_visual.FRAMES_FAILED)
         self.assertEqual(self.job_dirs(), [])
+
+    def test_empty_ocr_settings_fall_back(self):
+        os.environ["GRAB_TESSERACT"] = ""
+        os.environ["GRAB_OCR_LANGS"] = " "
+        self.assertEqual(grab_visual.tesseract_cmd(), ["tesseract"])
+        self.assertEqual(grab_visual.ocr_langs(), "eng")
 
 
 class VisualUnits(unittest.TestCase):
@@ -741,8 +815,14 @@ class VisualUnits(unittest.TestCase):
                "5\t1\t2\t1\t1\t1\t0\t0\t1\t1\t50\tlow\n"
                "5\t1\t3\t1\t1\t1\t0\t0\t1\t1\t95\t~~)\n"
                "5\t1\t4\t1\t1\t1\t0\t0\t1\t1\t95\tok\n"
-               "5\t1\t5\t1\t1\t1\t0\t0\t1\t1\t95\tМука\n")
-        self.assertEqual(grab_visual._ocr_lines(tsv), ["100g farina", "Мука"])
+               "5\t1\t5\t1\t1\t1\t0\t0\t1\t1\t95\tМука\n"
+               "5\t1\t6\t1\t1\t1\t0\t0\t1\t1\t95\t10\n"
+               "5\t1\t6\t1\t1\t2\t0\t0\t1\t1\t95\tmin\n"
+               "5\t1\t7\t1\t1\t1\t0\t0\t1\t1\t95\t180°C\n"
+               "5\t1\t8\t1\t1\t1\t0\t0\t1\t1\t95\t200\n"
+               "5\t1\t8\t1\t1\t2\t0\t0\t1\t1\t95\tg\n")
+        self.assertEqual(grab_visual._ocr_lines(tsv),
+                         ["100g farina", "Мука", "10 min", "180°C", "200 g"])
 
     def test_dhash_dedupe_and_spread(self):
         flat = bytes([10] * 72)
@@ -761,7 +841,8 @@ class VisualUnits(unittest.TestCase):
 
     def test_stamp(self):
         self.assertEqual(grab_visual.stamp(0), "0:00.0")
-        self.assertEqual(grab_visual.stamp(75.25), "1:15.2")
+        self.assertEqual(grab_visual.stamp(75.24), "1:15.2")
+        self.assertEqual(grab_visual.stamp(59.96), "1:00.0")
 
     def test_subtitles_prefer_a_file_with_text(self):
         d = Path(tempfile.mkdtemp())
@@ -769,4 +850,14 @@ class VisualUnits(unittest.TestCase):
         (d / "media.en.vtt").write_text("WEBVTT\n\nNOTE a comment\nmore note\n\n")
         (d / "media.it.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nCiao\n")
         self.assertEqual(grab_visual.subtitles(d), "Ciao")
+        # Italian before English, whatever the file names sort to; a BOM is no text.
+        (d / "media.en-US.vtt").write_text("\ufeffWEBVTT\n\n00:00.000 --> 00:01.000\nHi\n",
+                                           encoding="utf-8")
+        self.assertEqual(grab_visual.subtitles(d), "Ciao")
+        (d / "media.it.srt").unlink()
+        self.assertEqual(grab_visual.subtitles(d), "Hi")
         self.assertIsNone(grab_visual.subtitles(d / "nothing"))
+
+
+if __name__ == "__main__":
+    unittest.main()

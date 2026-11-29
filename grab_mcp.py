@@ -72,10 +72,13 @@ MAX_FALLBACKS = 3
 # The filter applies to every site; of the allowed extractors only TikTok uses that id,
 # and "/b" still gets a format with its own audio.
 AUDIO_FIRST = "ba[format_id!=audio]/b"
-# Frames only need the picture: no audio, and no more than 720p (frames are cut to 768 px).
-VIDEO_FIRST = "bv*[height<=720][format_id!=audio]/b"
+# Frames only need the picture: no audio, and at most 1280 px a side, so a vertical 720p
+# video qualifies (frames are cut to 768 px). "<=?" lets a format with no size through.
+VIDEO_FIRST = "bv*[height<=?1280][width<=?1280]/b"
 SUB_LANGS = "it.*,en.*,ru.*"
+SUBS_FAILED = b"Unable to download video subtitles"
 CHUNK_SECONDS = 300
+NOT_MEDIA = (".json", ".vtt", ".srt", ".part", ".ytdl", ".txt")
 MODES = ("auto", "audio", "visual", "both")
 DEFAULT_MODE = "auto"
 DEFAULT_FRAMES = 24
@@ -156,7 +159,7 @@ def copy_cookies(jobdir):
     return dst
 
 
-def ytdlp_argv(url, jobdir, fmt, cookies, stem="media"):
+def ytdlp_argv(url, jobdir, fmt, cookies, stem="media", subs=False):
     cmd = grab_core.ytdlp_cmd() + [
         "--ignore-config", "--quiet", "--no-warnings", "--no-progress", "--no-simulate",
         # A post with several videos (Instagram carousel, X) is a playlist even with
@@ -165,12 +168,11 @@ def ytdlp_argv(url, jobdir, fmt, cookies, stem="media"):
         "--no-playlist", "--playlist-items", "1", "--no-write-playlist-metafiles",
         "--use-extractors", EXTRACTORS, "--match-filters", MATCH_FILTER,
         "--max-filesize", MAX_FILESIZE, "-f", fmt, "--write-info-json",
-        # Subtitles are text the site already has; a failed subtitle download is only a
-        # warning in yt-dlp's default error mode.
-        "--write-subs", "--write-auto-subs", "--sub-langs", SUB_LANGS,
-        "--sub-format", "vtt/srt/best",
         "-o", f"{jobdir}/{stem}.%(ext)s", "--print", "after_move:filepath",
     ]
+    if subs:
+        cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", SUB_LANGS,
+                "--sub-format", "vtt/srt/best"]
     if cookies:
         cmd += ["--cookies", str(cookies)]
     return cmd + ["--", url]
@@ -187,11 +189,19 @@ def watch_media(jobdir, stem="media"):
         raise GrabError(TOO_LONG)
 
 
-def download(url, jobdir, job, fmt, cookies, stem="media"):
-    """Path of the downloaded file inside jobdir, or GrabError with a short message."""
+def download(url, jobdir, job, fmt, cookies, stem="media", subs=False):
+    """Path of the downloaded file inside jobdir, or GrabError with a short message.
+
+    With subs, also the site's subtitles. A failed subtitle download stops the whole
+    yt-dlp run (it raises DownloadError in the default error mode): then the run is
+    done again without subtitles."""
     check_space(jobdir)
-    res = job.run(ytdlp_argv(url, jobdir, fmt, cookies, stem), capture_stderr=True,
+    res = job.run(ytdlp_argv(url, jobdir, fmt, cookies, stem, subs), capture_stderr=True,
                   watch=lambda: watch_media(jobdir, stem))
+    if subs and res.returncode != 0 and SUBS_FAILED in res.stderr:
+        log("subtitles failed: downloading without them")
+        res = job.run(ytdlp_argv(url, jobdir, fmt, cookies, stem), capture_stderr=True,
+                      watch=lambda: watch_media(jobdir, stem))
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", "replace")
         raise GrabError(NEEDS_LOGIN if LOGIN_HINT.search(err) else DOWNLOAD_FAILED)
@@ -221,7 +231,7 @@ def full_audio(media, jobdir, job):
 
 def media_with_audio(url, jobdir, job, cookies):
     """Download the audio first; if it is missing or cut, try formats with their own audio."""
-    media = download(url, jobdir, job, AUDIO_FIRST, cookies)
+    media = download(url, jobdir, job, AUDIO_FIRST, cookies, subs=True)
     try:
         if full_audio(media, jobdir, job):
             return media
@@ -336,7 +346,10 @@ def audio_part(url, jobdir, job, cookies, need_audio):
     try:
         media = media_with_audio(url, jobdir, job, cookies)
     except GrabError as e:
-        if isinstance(e, Stopped) or str(e) != NO_AUDIO or need_audio:
+        # A video with no sound at all can have no format that "ba/b" accepts: yt-dlp
+        # then fails the download. The visual part tries again, and reports a real
+        # download failure itself.
+        if isinstance(e, Stopped) or str(e) not in (NO_AUDIO, DOWNLOAD_FAILED) or need_audio:
             raise
         return None, "", "no_audio"
     job.check()
@@ -354,9 +367,14 @@ def audio_part(url, jobdir, job, cookies, need_audio):
 
 
 def visual_part(url, jobdir, job, cookies, media, max_frames):
-    """(Visual, [JPEG bytes of each contact sheet]). Reuses media when it has a picture."""
-    if media is None or not grab_visual.has_video(media, job):
-        media = download(url, jobdir, job, VIDEO_FIRST, cookies, stem="video")
+    """(Visual, [JPEG bytes of each contact sheet]). Reuses a file that the audio part
+    downloaded when it has a picture (also one that had no usable audio)."""
+    done = [media] if media is not None else sorted(
+        p for p in Path(jobdir).glob("media.*") if p.suffix not in NOT_MEDIA)
+    media = next((m for m in done if m.is_file() and grab_visual.has_video(m, job)), None)
+    if media is None:
+        first = not (Path(jobdir) / "media.info.json").exists()
+        media = download(url, jobdir, job, VIDEO_FIRST, cookies, stem="video", subs=first)
     job.check()
     check_space(jobdir)
     try:
@@ -389,7 +407,14 @@ def run_job(url, job, root, mode="auto", max_frames=DEFAULT_FRAMES):
             media, text, status = audio_part(url, jobdir, job, cookies, mode == "audio")
         visual, sheets = None, []
         if mode in ("visual", "both") or (mode == "auto" and status != "ok"):
-            visual, sheets = visual_part(url, jobdir, job, cookies, media, max_frames)
+            try:
+                visual, sheets = visual_part(url, jobdir, job, cookies, media, max_frames)
+            except Stopped:
+                raise
+            except GrabError as e:
+                if not text:  # nothing else to give back
+                    raise
+                log(f"visual part failed, returning the transcript only: {e}")
         result = {**metadata(jobdir), "subtitles": grab_visual.subtitles(jobdir),
                   "transcript": text, "transcript_status": status, "visual": visual}
         return result, sheets

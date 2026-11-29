@@ -39,11 +39,11 @@ QUANTITY = re.compile(
 
 
 def tesseract_cmd():
-    return shlex.split(os.environ.get("GRAB_TESSERACT", "tesseract"))
+    return shlex.split(os.environ.get("GRAB_TESSERACT") or "tesseract")
 
 
 def ocr_langs():
-    return os.environ.get("GRAB_OCR_LANGS", "eng")
+    return os.environ.get("GRAB_OCR_LANGS", "").strip() or "eng"
 
 
 def transcript_status(text, duration):
@@ -61,13 +61,23 @@ def transcript_status(text, duration):
     return "ok"
 
 
+LANG_ORDER = ("it", "en", "ru")
+
+
+def _lang_rank(path):
+    lang = path.name.split(".")[-2].lower()
+    return next((i for i, code in enumerate(LANG_ORDER) if lang.startswith(code)),
+                len(LANG_ORDER)), path.name
+
+
 def subtitles(jobdir, stems=("media", "video")):
-    """Plain text of the first subtitle file yt-dlp wrote (VTT or SRT), or None."""
-    files = sorted(p for s in stems for ext in ("vtt", "srt")
-                   for p in Path(jobdir).glob(f"{s}.*.{ext}"))
+    """Plain text of a subtitle file yt-dlp wrote (VTT or SRT), Italian first, then
+    English, then Russian; None if there is none with text."""
+    files = sorted((p for s in stems for ext in ("vtt", "srt")
+                    for p in Path(jobdir).glob(f"{s}.*.{ext}")), key=_lang_rank)
     for path in files:
         try:
-            raw = path.read_text(encoding="utf-8", errors="replace")
+            raw = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         lines, block = [], None
@@ -76,7 +86,9 @@ def subtitles(jobdir, stems=("media", "video")):
             if not line:
                 block = None
                 continue
-            if block is None and line.split(" ")[0] in ("WEBVTT", "NOTE", "STYLE", "REGION"):
+            if block is None and (line == "WEBVTT" or line.startswith("WEBVTT ")
+                                  or line in ("NOTE", "STYLE", "REGION")
+                                  or line.startswith("NOTE ")):
                 block = "skip"
             if block == "skip" or "-->" in line or line.isdigit():
                 continue
@@ -100,7 +112,8 @@ def dhash(raw):
 
 
 def _probe_video(path, job):
-    res = job.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+    # "V" leaves out attached pictures: the cover art of an audio file is no video.
+    res = job.run(["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
                    "stream=width,height,codec_type", "-of", "csv=p=0", str(path)])
     if res.returncode != 0:
         return None
@@ -132,7 +145,7 @@ def extract_frames(media, outdir, job, duration=None, max_seconds=None):
     gap = max(GAP, duration / LONG_GAP_FRAMES) if long else GAP
     select = f"isnan(prev_selected_t)+gt(scene\\,{SCENE})+gte(t-prev_selected_t\\,{gap})"
     scale = (f"scale='if(gt(iw,ih),{LONG_SIDE},-2)':'if(gt(iw,ih),-2,{LONG_SIDE})'")
-    graph = (f"[0:v]select='{select}',showinfo,split[a][b];"
+    graph = (f"[0:V:0]select='{select}',showinfo,split[a][b];"
              f"[a]{scale}[big];[b]scale=9:8,format=gray[small]")
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-y"]
     if long:
@@ -197,11 +210,12 @@ def _ocr_lines(tsv):
         groups.setdefault(tuple(cols[1:5]), []).append(word)
     lines = []
     for words in groups.values():
-        good = [w for w in words if sum(c.isalnum() for c in w) >= max(2, len(w) * 0.6)
-                or w.isdigit()]
+        good = [w for w in words if sum(c.isalnum() for c in w) >= len(w) / 2]
         line = " ".join(good)
-        letters = sum(c.isalpha() for c in line)
-        if len(good) >= 2 and letters >= 4 or len(good) == 1 and letters >= 4:
+        alnum = sum(c.isalnum() for c in line)
+        # "10 min" and "180°C" stay; "Oe" or "rl" alone is noise.
+        if alnum >= 3 and (any(c.isdigit() for c in line) or len(good) >= 2
+                           or sum(c.isalpha() for c in line) >= 4):
             lines.append(line)
     return lines
 
@@ -210,7 +224,7 @@ def on_screen_text(frames, job):
     """[{"t", "text"}]: each distinct text line, with the time it first shows up.
     Empty when tesseract is not installed."""
     cmd = tesseract_cmd()
-    if not shutil.which(cmd[0]):
+    if not cmd or not shutil.which(cmd[0]):
         return []
     langs = ocr_langs()
 
@@ -233,7 +247,8 @@ def on_screen_text(frames, job):
 
 
 def stamp(t):
-    return f"{int(t // 60)}:{t % 60:04.1f}"
+    minutes, tenths = divmod(round(t * 10), 600)
+    return f"{minutes}:{tenths / 10:04.1f}"
 
 
 def contact_sheets(frames, outdir, job, vertical=True):
@@ -250,10 +265,13 @@ def contact_sheets(frames, outdir, job, vertical=True):
         sdir.mkdir(mode=0o700)
         for k, (t, jpg, _) in enumerate(part):
             label = stamp(t).replace(":", "\\:")
-            job.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(jpg),
-                     "-vf", f"scale={tile_w}:-2,drawtext=text='{label}':x=8:y=8:"
-                     "fontsize=28:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=6",
-                     "-q:v", "3", str(sdir / f"t{k:03d}.jpg")], check=True)
+            tile = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(jpg), "-vf"]
+            out_tile = ["-q:v", "3", str(sdir / f"t{k:03d}.jpg")]
+            res = job.run(tile + [f"scale={tile_w}:-2,drawtext=text='{label}':x=8:y=8:"
+                                  "fontsize=28:fontcolor=white:box=1:boxcolor=black@0.7:"
+                                  "boxborderw=6"] + out_tile)
+            if res.returncode != 0:  # an ffmpeg with no drawtext or no font: no label
+                job.run(tile + [f"scale={tile_w}:-2"] + out_tile, check=True)
         out = sdir / "sheet.jpg"
         layout = f"{cols}x{rows}" if len(part) == per else (
             f"{min(cols, len(part))}x{-(-len(part) // cols)}")
