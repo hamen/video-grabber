@@ -101,11 +101,26 @@ Agents that change the code read [`AGENTS.md`](AGENTS.md).
 ## MCP mode
 
 `grab_mcp.py` serves `grab` as an [MCP](https://modelcontextprotocol.io) server over stdio,
-so an AI client can ask for a transcript. It has one tool:
+so an AI client can ask what a video says or shows. It has one tool:
 
 ```
-grab_transcript(url) -> {title, uploader, duration_s, upload_date, webpage_url, description, transcript}
+grab_transcript(url, mode="auto", max_frames=24)
+  -> {title, uploader, duration_s, upload_date, webpage_url, description,
+      subtitles, transcript, transcript_status, visual}
+     + one JPEG contact sheet per 8 (vertical video) or 9 frames, as MCP image content
 ```
+
+- `transcript_status`: `ok`, `empty`, `too_short` (under 40 words a minute), `likely_lyrics`
+  (many repeated phrases and no number or amount), `no_audio` or `skipped`.
+- `mode`: `auto` adds the visual part when the status is not `ok`; `audio` never does;
+  `visual` skips the sound; `both` does both.
+- `visual`: `frames_s` (the time of each frame), `on_screen_text` (lines that tesseract reads,
+  each with the time it first shows) and `contact_sheets` (how many images follow the JSON).
+  Frames come from scene cuts plus one every 1.5 seconds, near-duplicates out, spread over the
+  video. Each frame on a sheet carries its time. There is no local vision model: the model
+  that called the tool looks at the sheets. This is for videos that show what they do
+  (recipe videos with music only, text on screen).
+- `subtitles`: the site's own subtitles in Italian, English or Russian, when it has them.
 
 ```bash
 uv run grab_mcp.py      # uv installs the mcp package that the script declares inline
@@ -121,21 +136,23 @@ It is stricter than the CLI, because the caller is a model and not you at a term
 - **Limits:** videos of at most 20 minutes with a known length, no live streams, at most
   300 MB per file, 10 minutes per call. One call runs at a time; a second call waits up to
   60 seconds, then gets "busy".
-- **Audio only:** it downloads the audio track first, and a full format only when that audio
-  is missing or cut. No video file is kept.
+- **Audio first:** it downloads the audio track first, and a full format only when that audio
+  is missing or cut. The visual part reuses that file when it has a picture, else it
+  downloads the video at 720p or less. No file is kept.
 - **Clean up:** each call works in a new private directory under `$GRAB_TMP`, deleted at the
   end, also on a timeout or a cancel. A timeout or a cancel kills yt-dlp, ffmpeg and the STT
   command, with their children.
-- **Errors:** short messages ("video needs a login", "too long", "transcript is empty", ...).
-  The result never holds yt-dlp, ffmpeg or STT output or a local path. An empty transcript is
-  an error.
+- **Errors:** short messages ("video needs a login", "too long", "no usable audio", ...).
+  The result never holds yt-dlp, ffmpeg, tesseract or STT output or a local path. An empty
+  transcript is a status, not an error.
 - **Cookies:** it never reads a browser. Set `GRAB_COOKIE_FILE` to a Netscape `cookies.txt`
   (for example one that `yt-dlp --cookies-from-browser chrome --cookies FILE` wrote) and each
   call uses a private copy of it. Keep only the cookies of the sites above in that file.
 
 Environment: `GRAB_TMP` (default: a `grab-mcp` directory in the system temp),
 `GRAB_COOKIE_FILE`, `GRAB_STT_CMD`, `GRAB_YTDLP`, `GRAB_TIMEOUT` (seconds, default 600),
-`GRAB_BUSY_WAIT` (seconds, default 60).
+`GRAB_BUSY_WAIT` (seconds, default 60), `GRAB_TESSERACT` (default `tesseract`; without it,
+`on_screen_text` stays empty), `GRAB_OCR_LANGS` (default `eng`, for example `eng+ita+rus`).
 
 To reach it from a remote client, put an HTTP bridge such as
 [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy) in front of it, bound to localhost, and

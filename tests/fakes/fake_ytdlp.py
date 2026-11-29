@@ -11,6 +11,9 @@ The URL query sets the behavior, so one batch can mix cases:
   mode=MODE    see below; $FAKE_MODE is the default
   ext=webm     VP9 + Opus in WebM (no per-stream durations) instead of H.264 + AAC in MP4
   dur=SECONDS  length (default $FAKE_DURATION, else 4)
+  pic=life     a picture that changes all the time (Game of Life), so frames differ;
+               default: plain black
+  subs=1       with --write-subs, also write <name>.eng-US.vtt next to the media
 
 MODE:
   ok           video and audio of the same length
@@ -115,8 +118,15 @@ if audio_only or music:
 short = (mode == "alwaysshort" or (mode == "truncated" and fmt != "b")
          or (mode in ("mirror", "mirrorbad") and fmt != "h264-0"))
 audio = 1.0 if short else duration
+if query.get("subs") == "1" and "--write-subs" in argv:
+    (path.parent / (path.stem + ".eng-US.vtt")).write_text(
+        "WEBVTT\n\n00:00.000 --> 00:01.000\n<c>Hello</c> there\n\n"
+        "00:01.000 --> 00:02.000\nHello there\n\n00:02.000 --> 00:03.000\n"
+        "Two cups of flour\n")
+picture = ("life=s=64x112:rate=25:ratio=0.5:mold=0,format=yuv420p" if query.get("pic") == "life"
+           else "color=c=black:s=64x64")
 cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-       "-f", "lavfi", "-i", f"color=c=black:s=64x64:d={duration}"]
+       "-f", "lavfi", "-t", str(duration), "-i", picture]
 if mode != "silent" and not (mode == "mirrorsilent" and fmt != "h264-0"):
     cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={audio}"]
 if ext == "webm":

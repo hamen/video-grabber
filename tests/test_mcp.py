@@ -2,6 +2,7 @@
 
 They need the mcp package: bin/ci runs them with `uv run --with-requirements grab_mcp.py`.
 """
+import base64
 import json
 import os
 import select
@@ -20,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 
 import grab_core  # noqa: E402
 import grab_mcp  # noqa: E402
+import grab_visual  # noqa: E402
 
 TIKTOK = "https://www.tiktok.com/@someone/video/123"
 
@@ -47,11 +49,13 @@ class Base(unittest.TestCase):
             "FAKE_LOG": str(self.log),
             "GRAB_YTDLP": f"{sys.executable} {FAKES / 'fake_ytdlp.py'}",
             "GRAB_STT_CMD": f"{sys.executable} {FAKES / 'fake_stt.py'}",
+            "GRAB_TESSERACT": f"{sys.executable} {FAKES / 'fake_tesseract.py'}",
+            "GRAB_OCR_LANGS": "eng+ita",
         }
-        self.saved = {k: os.environ.get(k) for k in
-                      list(self.env) + ["FAKE_STT", "FAKE_MODE", "GRAB_COOKIE_FILE"]}
+        extra = ["FAKE_STT", "FAKE_MODE", "FAKE_OCR", "GRAB_COOKIE_FILE"]
+        self.saved = {k: os.environ.get(k) for k in list(self.env) + extra}
         os.environ.update(self.env)
-        for k in ("FAKE_STT", "FAKE_MODE", "GRAB_COOKIE_FILE"):
+        for k in extra:
             os.environ.pop(k, None)
         self.addCleanup(self.restore_env)
 
@@ -81,7 +85,18 @@ class Base(unittest.TestCase):
         return list(self.root.glob("job-*")) if self.root.exists() else []
 
     def run_job(self, url=TIKTOK, timeout=60):
-        return grab_mcp.run_job(url, grab_core.Job(timeout), self.root)
+        """Sound only (mode "audio"): the result without the sheets. The fake STT says
+        "block 4", too few words for "auto" to stop there."""
+        return self.run_full(url, timeout, "audio")[0]
+
+    def run_full(self, url=TIKTOK, timeout=60, mode="auto", max_frames=24):
+        return grab_mcp.run_job(url, grab_core.Job(timeout), self.root, mode, max_frames)
+
+    def ocr_calls(self):
+        return [l for l in self.log.read_text().splitlines() if l.startswith("ocr ")]
+
+    def stt_calls(self):
+        return [l for l in self.log.read_text().splitlines() if l.startswith("stt ")]
 
     def assert_error(self, message, url=TIKTOK, timeout=60):
         with self.assertRaises(grab_core.GrabError) as cm:
@@ -124,7 +139,7 @@ class YtdlpArgv(Base):
         self.assertEqual(argv[-2:], ["--", TIKTOK])
         joined = " ".join(argv)
         for flag in ["--ignore-config", "--no-playlist", "--write-info-json",
-                     "--no-write-playlist-metafiles"]:
+                     "--no-write-playlist-metafiles", "--write-subs", "--write-auto-subs"]:
             self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("--playlist-items") + 1], "1")
         self.assertEqual(argv[argv.index("--use-extractors") + 1], grab_mcp.EXTRACTORS)
@@ -134,6 +149,9 @@ class YtdlpArgv(Base):
         self.assertEqual(argv[argv.index("--max-filesize") + 1], "300M")
         self.assertEqual(argv[argv.index("-f") + 1], "ba[format_id!=audio]/b")
         self.assertEqual(argv[argv.index("-o") + 1], "/jobs/job-1/media.%(ext)s")
+        self.assertEqual(argv[argv.index("--sub-langs") + 1], "it.*,en.*,ru.*")
+        video = grab_mcp.ytdlp_argv(TIKTOK, "/jobs/job-1", grab_mcp.VIDEO_FIRST, None, "video")
+        self.assertEqual(video[video.index("-o") + 1], "/jobs/job-1/video.%(ext)s")
         self.assertNotIn("--cookies", argv)
         self.assertNotIn("cookies-from-browser", joined)
 
@@ -149,7 +167,8 @@ class RunJob(Base):
         self.assertEqual(result, {
             "title": "Test video", "uploader": "tester", "duration_s": 4.0,
             "upload_date": "20261115", "webpage_url": TIKTOK, "description": "A test.",
-            "transcript": "block 4"})
+            "subtitles": None, "transcript": "block 4", "transcript_status": "too_short",
+            "visual": None})
         self.assertEqual(self.job_dirs(), [])
         self.assertEqual(len(self.ytdlp_calls()), 1)
         self.assertEqual(oct(self.root.stat().st_mode & 0o777), "0o700")
@@ -226,9 +245,12 @@ class RunJob(Base):
     def test_filtered_video_is_too_long(self):
         self.assert_error(grab_mcp.TOO_LONG, TIKTOK + "?mode=skip")
 
-    def test_empty_transcript_is_an_error(self):
+    def test_empty_transcript_in_audio_mode_is_a_status_not_an_error(self):
         os.environ["FAKE_STT"] = "empty"
-        self.assert_error(grab_mcp.EMPTY)
+        result = self.run_job()
+        self.assertEqual((result["transcript"], result["transcript_status"]), ("", "empty"))
+        self.assertIsNone(result["visual"])
+        self.assertEqual(self.ocr_calls(), [])
 
     def test_stt_failure(self):
         os.environ["FAKE_STT"] = "fail"
@@ -344,7 +366,7 @@ class RunJob(Base):
         from mcp.server.mcpserver.exceptions import ToolError
         saved = (grab_mcp.run_job, grab_mcp.ROOT)
 
-        def boom(url, job, root):
+        def boom(url, job, root, mode, max_frames):
             raise RuntimeError("/srv/secret/path")
         grab_mcp.run_job, grab_mcp.ROOT = boom, str(self.root)
         self.addCleanup(lambda: (setattr(grab_mcp, "run_job", saved[0]),
@@ -431,7 +453,7 @@ class Cancel(Base):
             with anyio.fail_after(30):
                 return await grab_mcp.grab_transcript(TIKTOK)
 
-        result = anyio.run(scenario)
+        result = anyio.run(scenario).structured_content
         self.assertEqual(result["transcript"], "block 4")
         for pid in self.pids():
             self.assertFalse(alive(pid))
@@ -489,9 +511,20 @@ class Protocol(Base):
                 self.pending[msg["id"]] = msg
         return self.pending.pop(rid)
 
-    def call(self, rid, url):
+    def call(self, rid, url, **args):
         self.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
-                   "params": {"name": "grab_transcript", "arguments": {"url": url}}})
+                   "params": {"name": "grab_transcript", "arguments": {"url": url, **args}}})
+
+    def test_bad_mode_and_max_frames_are_refused(self):
+        self.start()
+        for rid, args, message in [(1, {"mode": "video"}, grab_mcp.BAD_MODE),
+                                   (2, {"max_frames": 0}, grab_mcp.BAD_FRAMES),
+                                   (3, {"max_frames": 49}, grab_mcp.BAD_FRAMES)]:
+            self.call(rid, TIKTOK, **args)
+            res = self.reply(rid)
+            self.assertTrue(res["result"]["isError"])
+            self.assertIn(message, self.text(res))
+        self.assertEqual(self.ytdlp_calls(), [])
 
     def text(self, msg):
         return msg["result"]["content"][0]["text"]
@@ -522,12 +555,20 @@ class Protocol(Base):
         self.send({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = self.reply(1)["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["grab_transcript"])
-        self.assertEqual(list(tools[0]["inputSchema"]["properties"]), ["url"])
+        self.assertEqual(list(tools[0]["inputSchema"]["properties"]),
+                         ["url", "mode", "max_frames"])
+        self.assertIn("visual", tools[0]["outputSchema"]["properties"])
         self.call(2, TIKTOK)
         res = self.reply(2)["result"]
         self.assertFalse(res.get("isError"))
         self.assertEqual(res["structuredContent"]["transcript"], "block 4")
         self.assertEqual(res["structuredContent"]["title"], "Test video")
+        # "block 4" is too short for 4 s, so auto adds the frames: JSON text, then a sheet.
+        self.assertEqual(res["structuredContent"]["transcript_status"], "too_short")
+        self.assertEqual([c["type"] for c in res["content"]], ["text", "image"])
+        self.assertEqual(json.loads(res["content"][0]["text"]), res["structuredContent"])
+        self.assertEqual(res["content"][1]["mimeType"], "image/jpeg")
+        self.assertTrue(base64.b64decode(res["content"][1]["data"]).startswith(b"\xff\xd8"))
         self.call(3, "https://127.0.0.1/x")
         res = self.reply(3)
         self.assertTrue(res["result"]["isError"])
@@ -569,8 +610,9 @@ class Protocol(Base):
 
     def test_errors_hold_no_path_or_stderr(self):
         self.start()
-        for rid, mode in enumerate(["error", "fail", "skip", "silent"], 1):
-            self.call(rid, f"{TIKTOK}?mode={mode}")
+        # mode "audio": in "auto", a silent video is no error (it gets the frames).
+        for rid, mode in enumerate(["error", "fail", "skip", "silent", "corrupt"], 1):
+            self.call(rid, f"{TIKTOK}?mode={mode}", mode="audio")
             msg = self.reply(rid)
             self.assertTrue(msg["result"]["isError"])
             text = self.text(msg)
@@ -581,3 +623,150 @@ class Protocol(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Visual(Base):
+    def test_auto_adds_frames_when_the_transcript_is_thin(self):
+        result, sheets = self.run_full(TIKTOK + "?pic=life")
+        self.assertEqual(result["transcript_status"], "too_short")
+        v = result["visual"]
+        self.assertGreater(len(v["frames_s"]), 1)
+        self.assertEqual(v["frames_s"], sorted(v["frames_s"]))
+        self.assertEqual(v["frames_s"][0], 0.0)
+        self.assertEqual(v["contact_sheets"], len(sheets))
+        self.assertTrue(all(j.startswith(b"\xff\xd8") for j in sheets))
+        # The same line on every frame shows up once, at its first time; noise is dropped.
+        self.assertEqual(v["on_screen_text"], [{"t": 0.0, "text": "Two cups flour"}])
+        self.assertTrue(all(c.endswith(" eng+ita") for c in self.ocr_calls()))
+        # The first download had a picture, so there is no second one.
+        self.assertEqual(len(self.ytdlp_calls()), 1)
+        self.assertEqual(self.job_dirs(), [])
+
+    def test_auto_stops_at_the_sound_when_the_transcript_is_ok(self):
+        saved = grab_visual.MIN_WORDS_PER_MINUTE
+        grab_visual.MIN_WORDS_PER_MINUTE = 10
+        self.addCleanup(setattr, grab_visual, "MIN_WORDS_PER_MINUTE", saved)
+        result, sheets = self.run_full()
+        self.assertEqual(result["transcript_status"], "ok")
+        self.assertIsNone(result["visual"])
+        self.assertEqual(sheets, [])
+        self.assertEqual(self.ocr_calls(), [])
+
+    def test_visual_mode_skips_the_sound(self):
+        result, sheets = self.run_full(TIKTOK + "?pic=life", mode="visual")
+        self.assertEqual((result["transcript"], result["transcript_status"]), ("", "skipped"))
+        self.assertEqual(self.stt_calls(), [])
+        self.assertEqual([c[c.index("-f") + 1] for c in self.ytdlp_calls()],
+                         [grab_mcp.VIDEO_FIRST])
+        self.assertEqual(result["title"], "Test video")
+        self.assertGreaterEqual(len(sheets), 1)
+
+    def test_both_mode_does_both_even_when_the_transcript_is_ok(self):
+        saved = grab_visual.MIN_WORDS_PER_MINUTE
+        grab_visual.MIN_WORDS_PER_MINUTE = 10
+        self.addCleanup(setattr, grab_visual, "MIN_WORDS_PER_MINUTE", saved)
+        result, sheets = self.run_full(mode="both")
+        self.assertEqual(result["transcript_status"], "ok")
+        self.assertIsNotNone(result["visual"])
+        self.assertGreaterEqual(len(sheets), 1)
+
+    def test_audio_only_download_gets_a_video_for_the_frames(self):
+        result, sheets = self.run_full(TIKTOK + "?mode=audioshort&pic=life")
+        self.assertEqual([c[c.index("-f") + 1] for c in self.ytdlp_calls()],
+                         [grab_mcp.AUDIO_FIRST, "b"])
+        result, sheets = self.run_full(TIKTOK + "?mode=music&pic=life")
+        self.assertIn("transcript", result)
+
+    def test_silent_video_in_auto_mode_returns_the_frames(self):
+        result, sheets = self.run_full(TIKTOK + "?mode=silent&pic=life")
+        self.assertEqual(result["transcript_status"], "no_audio")
+        self.assertIsNotNone(result["visual"])
+        self.assertGreaterEqual(len(sheets), 1)
+        self.assertEqual(self.stt_calls(), [])
+        self.assertEqual(self.job_dirs(), [])
+
+    def test_silent_video_in_audio_mode_is_still_an_error(self):
+        with self.assertRaises(grab_core.GrabError) as cm:
+            self.run_full(TIKTOK + "?mode=silent", mode="audio")
+        self.assertEqual(str(cm.exception), grab_mcp.NO_AUDIO)
+
+    def test_max_frames_caps_the_frames(self):
+        result, sheets = self.run_full(TIKTOK + "?pic=life&dur=8", mode="visual", max_frames=3)
+        self.assertEqual(len(result["visual"]["frames_s"]), 3)
+        self.assertEqual(len(sheets), 1)
+        self.assertEqual(len(self.ocr_calls()), 3)
+
+    def test_ocr_failure_leaves_the_text_empty(self):
+        os.environ["FAKE_OCR"] = "fail"
+        result, sheets = self.run_full(TIKTOK + "?pic=life", mode="visual")
+        self.assertEqual(result["visual"]["on_screen_text"], [])
+        self.assertGreaterEqual(len(sheets), 1)
+
+    def test_missing_tesseract_leaves_the_text_empty(self):
+        os.environ["GRAB_TESSERACT"] = "no-such-ocr-command"
+        result, sheets = self.run_full(TIKTOK + "?pic=life", mode="visual")
+        self.assertEqual(result["visual"]["on_screen_text"], [])
+
+    def test_subtitles_are_returned_as_plain_text(self):
+        result = self.run_job(TIKTOK + "?subs=1")
+        self.assertEqual(result["subtitles"], "Hello there\nTwo cups of flour")
+
+    def test_frames_that_cannot_be_read(self):
+        self.assert_visual_error(TIKTOK + "?mode=corrupt")
+
+    def assert_visual_error(self, url):
+        with self.assertRaises(grab_core.GrabError):
+            self.run_full(url, mode="visual")
+        self.assertEqual(self.job_dirs(), [])
+
+
+class VisualUnits(unittest.TestCase):
+    def test_transcript_status(self):
+        st = grab_visual.transcript_status
+        self.assertEqual(st("", 30), "empty")
+        self.assertEqual(st("  ", 30), "empty")
+        self.assertEqual(st("only a few words here", 60), "too_short")
+        speech = ("first you take two hundred grams of flour and then you mix it with "
+                  "some yogurt until it looks smooth and then bake it for ten minutes")
+        self.assertEqual(st(speech, 30), "ok")
+        song = " ".join(["baby baby baby oh like baby baby baby no"] * 4)
+        self.assertEqual(st(song, 20), "likely_lyrics")
+        self.assertEqual(st(song + " add two cups", 20), "ok")
+        self.assertEqual(st("a b c", None), "ok")
+
+    def test_ocr_lines_drop_low_confidence_and_symbols(self):
+        tsv = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tl\tt\tw\th\tconf\ttext\n"
+               "5\t1\t1\t1\t1\t1\t0\t0\t1\t1\t90\t100g\n"
+               "5\t1\t1\t1\t1\t2\t0\t0\t1\t1\t90\tfarina\n"
+               "5\t1\t2\t1\t1\t1\t0\t0\t1\t1\t50\tlow\n"
+               "5\t1\t3\t1\t1\t1\t0\t0\t1\t1\t95\t~~)\n"
+               "5\t1\t4\t1\t1\t1\t0\t0\t1\t1\t95\tok\n"
+               "5\t1\t5\t1\t1\t1\t0\t0\t1\t1\t95\tМука\n")
+        self.assertEqual(grab_visual._ocr_lines(tsv), ["100g farina", "Мука"])
+
+    def test_dhash_dedupe_and_spread(self):
+        flat = bytes([10] * 72)
+        ramp = bytes(range(72))
+        self.assertEqual(grab_visual.dhash(flat), 0)
+        self.assertEqual(grab_visual.dhash(ramp), 0)  # rises left to right: no bit set
+        down = bytes(72 - i for i in range(72))
+        self.assertEqual(grab_visual.dhash(down), (1 << 64) - 1)
+        a, b = (0.0, "a", 0), (1.5, "b", 1)  # one bit apart: the same picture
+        c = (3.0, "c", (1 << 64) - 1)
+        self.assertEqual(grab_visual.dedupe([a, b, c, c]), [a, c])
+        frames = list(range(10))
+        self.assertEqual(grab_visual.spread(frames, 4), [0, 3, 6, 9])
+        self.assertEqual(grab_visual.spread(frames, 1), [0])
+        self.assertEqual(grab_visual.spread(frames, 20), frames)
+
+    def test_stamp(self):
+        self.assertEqual(grab_visual.stamp(0), "0:00.0")
+        self.assertEqual(grab_visual.stamp(75.25), "1:15.2")
+
+    def test_subtitles_prefer_a_file_with_text(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "media.en.vtt").write_text("WEBVTT\n\nNOTE a comment\nmore note\n\n")
+        (d / "media.it.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nCiao\n")
+        self.assertEqual(grab_visual.subtitles(d), "Ciao")
+        self.assertIsNone(grab_visual.subtitles(d / "nothing"))
