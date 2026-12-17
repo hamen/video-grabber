@@ -247,6 +247,12 @@ class RunJob(Base):
             with self.subTest(mode):
                 self.assert_error(grab_mcp.UNAVAILABLE, TIKTOK + f"?mode={mode}")
 
+    def test_refused_video_stops_auto_mode_after_one_download(self):
+        with self.assertRaises(grab_core.GrabError) as cm:
+            self.run_full(TIKTOK + "?mode=ipblocked", 60, "auto")
+        self.assertEqual(str(cm.exception), grab_mcp.UNAVAILABLE)
+        self.assertEqual(len(self.ytdlp_calls()), 1)
+
     def test_other_error_hides_stderr(self):
         e = self.assert_error(grab_mcp.DOWNLOAD_FAILED, TIKTOK + "?mode=error")
         self.assertNotIn("/", str(e))

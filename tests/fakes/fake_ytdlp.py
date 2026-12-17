@@ -67,7 +67,7 @@ if mode == "ipblocked":
     print("ERROR: [TikTok] 1: Your IP address is blocked from accessing this post", file=sys.stderr)
     sys.exit(1)
 if mode == "gone":
-    print("ERROR: [TikTok] 1: Video not available, status code 10231; please report this issue",
+    print("ERROR: [TikTok] 1: Video not available, status code 10231; see the FAQ on cookies",
           file=sys.stderr)
     sys.exit(1)
 if mode == "error":

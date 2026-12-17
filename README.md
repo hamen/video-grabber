@@ -62,11 +62,11 @@ export GRAB_STT_CMD="my-stt --model small"   # parsed like a shell command line
 ## Use
 
 ```bash
-grab URL [URL ...]                       # video + transcript
+grab URL [URL ...]                               # video + transcript
 grab --cookies-from-browser chrome:Default URL   # sites that want a login (TikTok, Instagram)
-grab --no-video URL                      # keep only the transcript and the metadata
-grab --no-transcribe URL                 # download only
-grab -f urls.txt -o ~/videos             # one URL per line; # starts a comment
+grab --no-video URL                              # keep only the transcript and the metadata
+grab --no-transcribe URL                         # download only
+grab -f urls.txt -o ~/videos                     # one URL per line; # starts a comment
 ```
 
 Each video gets a folder, `grab_out/<uploader>_<id>/`, with:
@@ -80,7 +80,7 @@ Progress and errors go to stderr. The exit status is 1 if any URL failed.
 
 `--cookies-from-browser` hands your browser's login for the site to yt-dlp. In November 2026
 TikTok refused every download without it. Downloads then count against your account. Name the
-Chrome profile that is signed in (`chrome:Default`, `chrome:Profile 1`): with a bare `chrome`,
+Chrome profile that is signed in (`chrome:Default`, `"chrome:Profile 1"`): with a bare `chrome`,
 yt-dlp reads the profile that was used last, which may have no login.
 
 I tested `grab` on TikTok (short `vm.tiktok.com` links included) and YouTube. Instagram goes
