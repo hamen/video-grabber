@@ -25,6 +25,8 @@ MODE:
   mirrorbad    like mirror, but "-f h264-1" is not media at all
   corrupt      a file that is not media at all
   fail         exit 1 with no output (a site that refuses the download)
+  ipblocked    exit 1 with yt-dlp's error for a TikTok post blocked for this IP address
+  gone         exit 1 with yt-dlp's error for a TikTok post that is not available
   error        exit 1 with an error that is not about a login
   skip         exit 0 with no output (a video that --match-filters rejects)
   hang         log "pid <own pid> <child pid>", start a child that sleeps, sleep
@@ -60,6 +62,13 @@ query = {k: v[0] for k, v in parse_qs(urlparse(argv[-1]).query).items()}
 mode = query.get("mode", os.environ.get("FAKE_MODE", "ok"))
 if mode == "fail":
     print("ERROR: login required", file=sys.stderr)
+    sys.exit(1)
+if mode == "ipblocked":
+    print("ERROR: [TikTok] 1: Your IP address is blocked from accessing this post", file=sys.stderr)
+    sys.exit(1)
+if mode == "gone":
+    print("ERROR: [TikTok] 1: Video not available, status code 10231; please report this issue",
+          file=sys.stderr)
     sys.exit(1)
 if mode == "error":
     print("ERROR: Unsupported URL: /some/local/path", file=sys.stderr)

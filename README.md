@@ -9,7 +9,7 @@
 command that runs on your machine. No audio goes to a cloud service.
 
 ```console
-$ grab --cookies-from-browser chrome https://vm.tiktok.com/<link>/
+$ grab --cookies-from-browser chrome:Default https://vm.tiktok.com/<link>/
 == https://vm.tiktok.com/<link>/
    audio track missing or cut short: downloading a format with its own audio
    transcript: grab_out/<creator>_<video-id>/transcript.txt (2170 words)
@@ -63,7 +63,7 @@ export GRAB_STT_CMD="my-stt --model small"   # parsed like a shell command line
 
 ```bash
 grab URL [URL ...]                       # video + transcript
-grab --cookies-from-browser chrome URL   # sites that want a login (TikTok, Instagram)
+grab --cookies-from-browser chrome:Default URL   # sites that want a login (TikTok, Instagram)
 grab --no-video URL                      # keep only the transcript and the metadata
 grab --no-transcribe URL                 # download only
 grab -f urls.txt -o ~/videos             # one URL per line; # starts a comment
@@ -79,7 +79,9 @@ On stdout, `grab` prints the folder of each finished video and nothing else, so 
 Progress and errors go to stderr. The exit status is 1 if any URL failed.
 
 `--cookies-from-browser` hands your browser's login for the site to yt-dlp. In November 2026
-TikTok refused every download without it. Downloads then count against your account.
+TikTok refused every download without it. Downloads then count against your account. Name the
+Chrome profile that is signed in (`chrome:Default`, `chrome:Profile 1`): with a bare `chrome`,
+yt-dlp reads the profile that was used last, which may have no login.
 
 I tested `grab` on TikTok (short `vm.tiktok.com` links included) and YouTube. Instagram goes
 through the same yt-dlp path, but I have not tested it yet.
@@ -146,7 +148,7 @@ It is stricter than the CLI, because the caller is a model and not you at a term
   The result never holds yt-dlp, ffmpeg, tesseract or STT output or a local path. An empty
   transcript is a status, not an error.
 - **Cookies:** it never reads a browser. Set `GRAB_COOKIE_FILE` to a Netscape `cookies.txt`
-  (for example one that `yt-dlp --cookies-from-browser chrome --cookies FILE` wrote) and each
+  (for example one that `yt-dlp --cookies-from-browser chrome:Default --cookies FILE` wrote) and each
   call uses a private copy of it. Keep only the cookies of the sites above in that file.
 
 Environment: `GRAB_TMP` (default: a `grab-mcp` directory in the system temp),

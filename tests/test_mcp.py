@@ -242,6 +242,11 @@ class RunJob(Base):
     def test_login_error(self):
         self.assert_error(grab_mcp.NEEDS_LOGIN, TIKTOK + "?mode=fail")
 
+    def test_refused_video_is_not_a_login_error(self):
+        for mode in ("ipblocked", "gone"):
+            with self.subTest(mode):
+                self.assert_error(grab_mcp.UNAVAILABLE, TIKTOK + f"?mode={mode}")
+
     def test_other_error_hides_stderr(self):
         e = self.assert_error(grab_mcp.DOWNLOAD_FAILED, TIKTOK + "?mode=error")
         self.assertNotIn("/", str(e))
