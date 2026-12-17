@@ -17,7 +17,7 @@ audio to the local STT command in 5-minute blocks. It writes one folder per vide
 
 ```bash
 grab URL [URL ...]                                   # video + transcript
-grab --cookies-from-browser chrome URL               # TikTok, Instagram: sites that want a login
+grab --cookies-from-browser chrome:Default URL       # TikTok, Instagram: sites that want a login
 grab --no-video URL                                  # transcript only, delete the video after
 grab --no-transcribe URL                             # video only
 grab -f urls.txt -o ~/videos                         # many URLs, one per line, # for comments
@@ -42,7 +42,7 @@ Short links work as they are (`vm.tiktok.com/...`, `youtu.be/...`, `instagram.co
 
 | stderr says | Do this |
 | --- | --- |
-| `download failed` + login hint | Run again with `--cookies-from-browser chrome` (or the browser the user is logged in with). Ask the user first if you do not know that they agreed to this: it uses their account. |
+| `download failed` + login hint | Run again with `--cookies-from-browser chrome:Default` (or the browser and profile the user is logged in with; a bare `chrome` reads the profile used last, which may have no login). Ask the user first if you do not know that they agreed to this: it uses their account. |
 | `audio track missing or cut short` | Nothing. `grab` downloads a format with its own audio by itself. |
 | `no format with complete audio` | The site gave no usable audio. Tell the user; do not retry in a loop. |
 | `transcript is empty` | The video has no speech (music, silent clip) or the STT heard none. Say so; do not invent a summary. |

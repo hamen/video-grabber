@@ -86,6 +86,8 @@ MAX_FRAMES = 48
 
 URL_NOT_ALLOWED = "URL not allowed: give an https link to a TikTok, Instagram, YouTube or X video"
 NEEDS_LOGIN = "video needs a login"
+UNAVAILABLE = ("the site does not give this video to the server (removed, or blocked for its "
+               "region or IP address): a login or a retry does not help")
 TOO_LONG = "too long: the video is over 20 minutes, live, of unknown length, or over 300 MB"
 DOWNLOAD_FAILED = "download failed"
 NO_AUDIO = "no usable audio"
@@ -98,6 +100,10 @@ INTERNAL = "internal error"
 
 LOGIN_HINT = re.compile(r"log ?in|sign in|cookies|private|age.restricted|confirm your age",
                         re.IGNORECASE)
+# yt-dlp's TikTok errors for one refused video; the login itself is fine. Checked before
+# LOGIN_HINT, whose words can also be in the advice that yt-dlp adds to an error.
+UNAVAILABLE_HINT = re.compile(r"\[TikTok\][^\n]*(IP address is blocked|video not available)",
+                              re.IGNORECASE)
 
 
 def log(msg):
@@ -204,6 +210,8 @@ def download(url, jobdir, job, fmt, cookies, stem="media", subs=False):
                       watch=lambda: watch_media(jobdir, stem))
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", "replace")
+        if UNAVAILABLE_HINT.search(err):
+            raise GrabError(UNAVAILABLE)
         raise GrabError(NEEDS_LOGIN if LOGIN_HINT.search(err) else DOWNLOAD_FAILED)
     lines = [l for l in res.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
     if not lines:  # yt-dlp skips a video that fails --match-filters or --max-filesize
